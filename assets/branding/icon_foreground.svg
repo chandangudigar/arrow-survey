@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+
+<g transform="translate(512 512) scale(0.58) translate(-512 -490)">
+  <ellipse cx="512" cy="400" rx="330" ry="92" transform="rotate(-12 512 400)" fill="none" stroke="#29ABE2" stroke-width="26"/>
+  <polygon points="512,150 220,830 360,830 512,476" fill="#29ABE2"/>
+  <polygon points="512,150 804,830 664,830 512,476" fill="#1B75BB"/>
+  <g fill="#1B75BB">
+    <rect x="454" y="642" width="52" height="52" rx="4"/>
+    <rect x="518" y="642" width="52" height="52" rx="4"/>
+    <rect x="454" y="706" width="52" height="52" rx="4"/>
+    <rect x="518" y="706" width="52" height="52" rx="4"/>
+  </g>
+  <clipPath id="legs"><polygon points="512,150 220,830 804,830"/></clipPath><path d="M834.8,331.4 A330,92 -12 0 1 189.2,468.6" fill="none" stroke="#FFFFFF" stroke-width="54" clip-path="url(#legs)"/><path d="M834.8,331.4 A330,92 -12 0 1 189.2,468.6" fill="none" stroke="#29ABE2" stroke-width="26"/>
+</g>
+</svg>

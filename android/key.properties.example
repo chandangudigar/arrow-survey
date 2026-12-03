@@ -1,0 +1,7 @@
+# Copy to android/key.properties and fill in. That file is gitignored --
+# never commit it, and never commit the .jks it points at.
+storePassword=<the store password you chose>
+keyPassword=<the key password you chose>
+keyAlias=upload
+# Absolute path is safest; a relative path resolves against android/app/.
+storeFile=/Users/chandangudigar/keys/arrow-survey-upload.jks

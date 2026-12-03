@@ -1,0 +1,90 @@
+rules_version = '2';
+
+// Server-side enforcement of the roles set on the Settings screen. The Flutter
+// and web clients hide controls a user may not use, but that is presentation
+// only -- anyone can call the Firestore API directly, so the same rules are
+// restated here where they cannot be bypassed.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function profile() {
+      return get(/databases/$(database)/documents/Users/$(request.auth.uid)).data;
+    }
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/Users/$(request.auth.uid))
+        && profile().role == 'admin';
+    }
+
+    // Admins always qualify. Plain users need the permission in their
+    // `permissions` list ('read' | 'edit' | 'delete'). Records saved before
+    // that list existed carry `access: 'write'` instead, which meant both
+    // edit and delete; accounts with neither field stay read-only.
+    function can(permission) {
+      return isAdmin()
+        || (signedIn()
+            && exists(/databases/$(database)/documents/Users/$(request.auth.uid))
+            && (('permissions' in profile())
+                ? permission in profile().permissions
+                : profile().get('access', '') == 'write'));
+    }
+
+    match /Users/{userId} {
+      // Every signed-in user can read the directory -- survey records show
+      // author names. Narrow this to isAdmin() if that is not wanted.
+      allow read: if signedIn();
+
+      // Self-registration writes exactly one document, its own, and cannot
+      // choose its privileges: role/permissions are pinned to the lowest
+      // level. (Older app builds still send access: 'read', also allowed.)
+      allow create: if isAdmin()
+        || (signedIn()
+            && request.auth.uid == userId
+            && request.resource.data.role == 'user'
+            && request.resource.data.get('permissions', ['read']) == ['read']
+            && request.resource.data.get('access', 'read') == 'read');
+
+      // Only admins change roles. A user may still update their own profile
+      // (the web Google sign-in refreshes name and photo on every login) as
+      // long as role, permissions and access come back unchanged, which closes the
+      // self-promotion path. Such a write must use merge so the untouched
+      // fields are still present in request.resource.data.
+      allow update: if isAdmin()
+        || (signedIn()
+            && request.auth.uid == userId
+            && request.resource.data.role == resource.data.role
+            && request.resource.data.get('permissions', null)
+                 == resource.data.get('permissions', null)
+            && request.resource.data.get('access', null)
+                 == resource.data.get('access', null));
+
+      allow delete: if isAdmin();
+    }
+
+    // Catch-all for the data collections: Work Order, Survey Record, and
+    // anything added later.
+    //
+    // A wildcard match is OR'd with the explicit /Users rules above rather
+    // than being overridden by them, so `Users` has to be excluded here --
+    // otherwise an edit-level account could edit its own profile document
+    // and promote itself to admin, defeating the block above.
+    match /{collection}/{docId} {
+      allow read: if signedIn();
+
+      // Creating a work order or survey counts as editing.
+      allow create: if collection != 'Users' && can('edit');
+
+      allow delete: if collection != 'Users' && can('delete');
+
+      // Renaming a work order is an admin-only action, so it is checked
+      // here as well as in the UI that hides the button.
+      allow update: if collection != 'Users'
+        && (collection == 'Work Order' ? isAdmin() : can('edit'));
+    }
+  }
+}
