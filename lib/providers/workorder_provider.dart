@@ -7,7 +7,17 @@ class Workorder {
   final String workOrderName;
   final String createdUser;
 
-  Workorder({required this.id, required this.workOrderName, required this.createdUser});
+  /// Put in front of the number in each survey's Survey Id, e.g. "ARW-" gives
+  /// ARW-1, ARW-2, ... Empty for work orders created before prefixes existed,
+  /// whose surveys are then numbered 1, 2, ...
+  final String surveyPrefix;
+
+  Workorder({
+    required this.id,
+    required this.workOrderName,
+    required this.createdUser,
+    this.surveyPrefix = '',
+  });
 }
 
 class WorkorderProvider extends ChangeNotifier {
@@ -32,12 +42,17 @@ class WorkorderProvider extends ChangeNotifier {
         fromServer = !snapshot.metadata.isFromCache;
         final namesByUid = await names;
         workorders = snapshot.docs
-            .map((doc) => Workorder(
-                  id: doc.id,
-                  workOrderName: doc.data()['work_ordername'] as String? ?? '',
-                  createdUser:
-                      resolveCreatorName(doc.data()['created_user'], namesByUid),
-                ))
+            .map(
+              (doc) => Workorder(
+                id: doc.id,
+                workOrderName: doc.data()['work_ordername'] as String? ?? '',
+                createdUser: resolveCreatorName(
+                  doc.data()['created_user'],
+                  namesByUid,
+                ),
+                surveyPrefix: doc.data()['survey_prefix']?.toString() ?? '',
+              ),
+            )
             .toList();
         isLoading = false;
         notifyListeners();
@@ -54,6 +69,7 @@ class WorkorderProvider extends ChangeNotifier {
   Future<void> addWorkorder(
     String id,
     String name,
+    String surveyPrefix,
     String uid,
     String fullname,
   ) async {
@@ -62,13 +78,21 @@ class WorkorderProvider extends ChangeNotifier {
       // there without a second read.
       'created_user': {'id': uid, 'fullname': fullname},
       'work_ordername': name,
+      'survey_prefix': surveyPrefix,
       'createdAt': DateTime.now().millisecondsSinceEpoch,
     });
     await loadWorkorders();
   }
 
-  Future<void> renameWorkorder(String id, String name) async {
-    await _service.updateWorkOrder(id, {'work_ordername': name});
+  Future<void> updateWorkorder(
+    String id,
+    String name,
+    String surveyPrefix,
+  ) async {
+    await _service.updateWorkOrder(id, {
+      'work_ordername': name,
+      'survey_prefix': surveyPrefix,
+    });
     await loadWorkorders();
   }
 

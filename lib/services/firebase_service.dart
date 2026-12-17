@@ -97,7 +97,9 @@ class FirebaseService {
     });
   }
 
-  Future<Map<String, String>> _fetchUserNames({bool serverFirst = false}) async {
+  Future<Map<String, String>> _fetchUserNames({
+    bool serverFirst = false,
+  }) async {
     final users = firestore.collection('Users');
     if (serverFirst) {
       try {
@@ -178,6 +180,54 @@ class FirebaseService {
             .collection('Survey Record')
             .where('work_order', isEqualTo: workOrderId),
       );
+
+  /// The Survey Ids already used in a work order, for numbering the next
+  /// survey. Reads the server, falling back to the device copy when offline.
+  Future<List<String>> getSurveyIds(String workOrderId) async {
+    final snapshot = await firestore
+        .collection('Survey Record')
+        .where('work_order', isEqualTo: workOrderId)
+        .get();
+    return [
+      for (final doc in snapshot.docs) doc.data()['order']?.toString() ?? '',
+    ];
+  }
+
+  /// Surveys in a work order whose Survey Id is a plain number ("41"), the
+  /// ones [addPrefixToSurveyIds] renames. Read from the server so the count
+  /// shown before renaming is current.
+  Future<List<QueryDocumentSnapshot<Map<String, dynamic>>>> plainIdSurveys(
+    String workOrderId,
+  ) async {
+    final snapshot = await firestore
+        .collection('Survey Record')
+        .where('work_order', isEqualTo: workOrderId)
+        .get(const GetOptions(source: Source.server));
+    final plainNumber = RegExp(r'^\d+$');
+    return [
+      for (final doc in snapshot.docs)
+        if (plainNumber.hasMatch(doc.data()['order']?.toString().trim() ?? ''))
+          doc,
+    ];
+  }
+
+  /// Puts [prefix] in front of every plain-number Survey Id in a work order:
+  /// "41" becomes "NWGELN41". Ids that already contain anything other than
+  /// digits are left alone, so running it twice changes nothing the second
+  /// time. Returns how many surveys were renamed.
+  Future<int> addPrefixToSurveyIds(String workOrderId, String prefix) async {
+    final docs = await plainIdSurveys(workOrderId);
+    // A batch holds at most 500 writes.
+    for (var start = 0; start < docs.length; start += 500) {
+      final batch = firestore.batch();
+      for (final doc in docs.skip(start).take(500)) {
+        final number = doc.data()['order'].toString().trim();
+        batch.update(doc.reference, {'order': '$prefix$number'});
+      }
+      await batch.commit();
+    }
+    return docs.length;
+  }
 
   /// Cache first, then server; see [_cacheThenServer].
   Stream<DocumentSnapshot<Map<String, dynamic>>> getSurvey(String id) =>

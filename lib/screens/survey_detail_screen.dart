@@ -1,4 +1,5 @@
 import 'package:arrow_survey/models/app_user.dart';
+import 'package:arrow_survey/models/survey_fields.dart';
 import 'package:arrow_survey/providers/auth_provider.dart';
 import 'package:arrow_survey/screens/survey_form_screen.dart';
 import 'package:arrow_survey/screens/survey_list_screen.dart';
@@ -167,9 +168,8 @@ class _DetailsTab extends StatelessWidget {
     ('residential_type', 'Residential Type'),
     ('floor_type', 'Floor Type'),
     ('strong_type', 'Strong Type'),
-    ('width', 'Width'),
-    ('length', 'Length'),
-    ('height', 'Height'),
+    // Stands in for the measurement rows; see build.
+    ('measurements', 'Measurement'),
     ('elec_meter_number', 'Electricity Meter Number'),
     ('elec_bill_number', 'Electricity Bill Number'),
     ('location', 'Location'),
@@ -185,16 +185,24 @@ class _DetailsTab extends StatelessWidget {
   static bool _looksLikeCoordinates(String value) =>
       _coordinatePattern.hasMatch(value);
 
-  /// Records without a stored unit came from the web form, which only takes
-  /// meters.
-  String _unitSuffix(String key) =>
-      survey.data['${key}_unit'] == 'feet' ? 'ft' : 'm';
-
   @override
   Widget build(BuildContext context) {
     final rows = <Widget>[];
 
     for (final (key, label) in _fields) {
+      if (key == 'measurements') {
+        final sets = readMeasurements(survey.data);
+        for (final (index, set) in sets.indexed) {
+          rows.add(
+            _DetailRow(
+              label: sets.length == 1 ? label : '$label ${index + 1}',
+              value: formatMeasurement(set),
+            ),
+          );
+        }
+        continue;
+      }
+
       final value = survey.data[key];
       final text = value?.toString() ?? '';
       // Skip fields this record never had, rather than padding the screen
@@ -210,7 +218,6 @@ class _DetailsTab extends StatelessWidget {
       // form presents it.
       final display = switch (key) {
         'floor_type' => 'G + $text',
-        'width' || 'length' || 'height' => '$text ${_unitSuffix(key)}',
         _ => text,
       };
       rows.add(_DetailRow(label: label, value: display));

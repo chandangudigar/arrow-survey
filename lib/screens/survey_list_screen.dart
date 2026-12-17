@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:arrow_survey/models/app_user.dart';
+import 'package:arrow_survey/models/survey_fields.dart';
 import 'package:arrow_survey/providers/auth_provider.dart';
 import 'package:arrow_survey/providers/workorder_provider.dart';
 import 'package:arrow_survey/screens/survey_detail_screen.dart';
@@ -172,13 +173,34 @@ class _SurveyListScreenState extends State<SurveyListScreen> {
         return value.isEmpty ? '' : 'G + $value';
       }
 
-      // Units can differ per record, so each value carries its own. Records
-      // without a stored unit came from the web form, which only took meters.
-      String dimension(Survey s, String key) {
-        final value = field(s, key);
-        if (value.isEmpty) return '';
-        return '$value ${s.data['${key}_unit'] == 'feet' ? 'ft' : 'm'}';
-      }
+      // One group of Width/Length/Height columns per measurement set, as
+      // many groups as the survey with the most sets needs. Units can differ
+      // per value, so each carries its own.
+      final measurements = {
+        for (final s in surveys) s.id: readMeasurements(s.data),
+      };
+      final setCount = measurements.values.fold(
+        1,
+        (most, sets) => sets.length > most ? sets.length : most,
+      );
+      List<String> measurementCells(Survey s) => [
+        for (var i = 0; i < setCount; i++)
+          for (final (key, _) in measurementDimensions)
+            i < measurements[s.id]!.length
+                ? formatDimension(measurements[s.id]![i], key)
+                : '',
+      ];
+
+      // In Survey Id order, so ARW-2 comes before ARW-10.
+      final ordered = [...surveys]
+        ..sort((a, b) {
+          final x = surveyNumber(a.order);
+          final y = surveyNumber(b.order);
+          if (x != null && y != null) return x.compareTo(y);
+          if (x != null) return -1;
+          if (y != null) return 1;
+          return a.order.compareTo(b.order);
+        });
 
       final rows = <List<dynamic>>[
         [
@@ -188,9 +210,10 @@ class _SurveyListScreenState extends State<SurveyListScreen> {
           'Residential Type',
           'Floor Type',
           'Strong Type',
-          'Width',
-          'Length',
-          'Height',
+          // "Width" etc. alone when there is only one set, as before.
+          for (var i = 1; i <= setCount; i++)
+            for (final (_, label) in measurementDimensions)
+              setCount == 1 ? label : '$label $i',
           'Electricity Meter Number',
           'Remarks',
           'Location',
@@ -199,7 +222,7 @@ class _SurveyListScreenState extends State<SurveyListScreen> {
           'Created By',
           'Image URL',
         ],
-        for (final s in surveys)
+        for (final s in ordered)
           [
             s.order,
             s.occupierName,
@@ -207,9 +230,7 @@ class _SurveyListScreenState extends State<SurveyListScreen> {
             field(s, 'residential_type'),
             floor(s),
             field(s, 'strong_type'),
-            dimension(s, 'width'),
-            dimension(s, 'length'),
-            dimension(s, 'height'),
+            ...measurementCells(s),
             field(s, 'elec_meter_number'),
             field(s, 'remarks'),
             field(s, 'location'),

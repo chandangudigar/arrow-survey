@@ -1,3 +1,4 @@
+import 'package:arrow_survey/models/survey_fields.dart';
 import 'package:arrow_survey/providers/auth_provider.dart';
 import 'package:arrow_survey/providers/workorder_provider.dart';
 import 'package:arrow_survey/screens/settings_screen.dart';
@@ -55,15 +56,65 @@ class _WorkorderScreenState extends State<WorkorderScreen> {
     WorkorderProvider provider,
     Workorder workorder,
   ) async {
-    final name = await showDialog<String>(
+    final result = await showDialog<(String, String, bool)>(
       context: context,
-      builder: (dialogContext) =>
-          _RenameWorkorderDialog(initialName: workorder.workOrderName),
+      builder: (dialogContext) => _RenameWorkorderDialog(
+        initialName: workorder.workOrderName,
+        initialPrefix: workorder.surveyPrefix,
+      ),
     );
 
-    // Unchanged or cancelled, so there is nothing to write.
-    if (name == null || name == workorder.workOrderName) return;
-    await provider.renameWorkorder(workorder.id, name);
+    if (result == null) return;
+    final (name, prefix, prefixExisting) = result;
+    if (name != workorder.workOrderName || prefix != workorder.surveyPrefix) {
+      await provider.updateWorkorder(workorder.id, name, prefix);
+    }
+    if (prefixExisting && prefix.isNotEmpty && mounted) {
+      await _addPrefixToExistingIds(workorder.id, prefix);
+    }
+  }
+
+  /// Renames the work order's plain-number Survey Ids ("41" -> "NWGELN41")
+  /// after the admin confirms how many will change.
+  Future<void> _addPrefixToExistingIds(
+    String workOrderId,
+    String prefix,
+  ) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final service = FirebaseService();
+    try {
+      final docs = await service.plainIdSurveys(workOrderId);
+      if (!mounted) return;
+      if (docs.isEmpty) {
+        messenger.showSnackBar(
+          const SnackBar(
+            content: Text('No Survey Ids without a prefix to change.'),
+          ),
+        );
+        return;
+      }
+      final example = docs.first.data()['order'].toString().trim();
+      final confirmed = await confirmAction(
+        context,
+        title: 'Add prefix to existing Survey Ids?',
+        message:
+            '${docs.length} surveys will be renamed, for example '
+            '$example → $prefix$example. Ids that already have letters '
+            'in them are left as they are.\n\n'
+            'This changes the saved records. To undo it, the ids would '
+            'have to be renamed back.',
+        confirmLabel: 'Rename ${docs.length}',
+      );
+      if (!confirmed) return;
+      final count = await service.addPrefixToSurveyIds(workOrderId, prefix);
+      messenger.showSnackBar(
+        SnackBar(content: Text('Added $prefix to $count Survey Ids.')),
+      );
+    } catch (e) {
+      messenger.showSnackBar(
+        SnackBar(content: Text('Could not rename Survey Ids: $e')),
+      );
+    }
   }
 
   @override
@@ -176,7 +227,7 @@ class _WorkorderScreenState extends State<WorkorderScreen> {
                                 if (authProvider.isAdmin)
                                   IconButton(
                                     icon: const Icon(Icons.edit),
-                                    tooltip: 'Rename work order',
+                                    tooltip: 'Edit work order',
                                     onPressed: () => _renameWorkorder(
                                       workorderProvider,
                                       workorder,
@@ -241,13 +292,17 @@ class _CreateWorkorderDialog extends StatefulWidget {
 
 class _CreateWorkorderDialogState extends State<_CreateWorkorderDialog> {
   final TextEditingController _controller = TextEditingController();
+  final TextEditingController _prefixController = TextEditingController();
   final String _id = DateTime.now().millisecondsSinceEpoch.toString();
   bool _isSaving = false;
+  // Once they type their own prefix, the name stops overwriting it.
+  bool _prefixTyped = false;
   String? _error;
 
   @override
   void dispose() {
     _controller.dispose();
+    _prefixController.dispose();
     super.dispose();
   }
 
@@ -268,6 +323,7 @@ class _CreateWorkorderDialogState extends State<_CreateWorkorderDialog> {
       await Provider.of<WorkorderProvider>(context, listen: false).addWorkorder(
         _id,
         name,
+        _prefixController.text.trim(),
         authProvider.user?.uid ?? '',
         authProvider.userData?['fullname']?.toString() ?? '',
       );
@@ -286,19 +342,33 @@ class _CreateWorkorderDialogState extends State<_CreateWorkorderDialog> {
   Widget build(BuildContext context) {
     return AlertDialog(
       title: const Text('Create Work Order'),
-      content: TextField(
-        controller: _controller,
-        autofocus: true,
-        enabled: !_isSaving,
-        textInputAction: TextInputAction.done,
-        decoration: InputDecoration(
-          labelText: 'Workorder Name',
-          errorText: _error,
-        ),
-        onChanged: (_) {
-          if (_error != null) setState(() => _error = null);
-        },
-        onSubmitted: (_) => _submit(),
+      // Scrolls when the keyboard leaves too little room.
+      scrollable: true,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TextField(
+            controller: _controller,
+            autofocus: true,
+            enabled: !_isSaving,
+            textInputAction: TextInputAction.next,
+            decoration: InputDecoration(
+              labelText: 'Workorder Name',
+              errorText: _error,
+            ),
+            onChanged: (name) {
+              if (!_prefixTyped) _prefixController.text = initialsPrefix(name);
+              if (_error != null) setState(() => _error = null);
+            },
+          ),
+          const SizedBox(height: 12),
+          _SurveyPrefixField(
+            controller: _prefixController,
+            enabled: !_isSaving,
+            onSubmitted: _submit,
+            onChanged: (_) => _prefixTyped = true,
+          ),
+        ],
       ),
       actions: [
         TextButton(
@@ -329,7 +399,11 @@ class _CreateWorkorderDialogState extends State<_CreateWorkorderDialog> {
 /// the still-live TextField would read a disposed controller and throw.
 class _RenameWorkorderDialog extends StatefulWidget {
   final String initialName;
-  const _RenameWorkorderDialog({required this.initialName});
+  final String initialPrefix;
+  const _RenameWorkorderDialog({
+    required this.initialName,
+    required this.initialPrefix,
+  });
 
   @override
   State<_RenameWorkorderDialog> createState() => _RenameWorkorderDialogState();
@@ -339,11 +413,19 @@ class _RenameWorkorderDialogState extends State<_RenameWorkorderDialog> {
   late final TextEditingController _controller = TextEditingController(
     text: widget.initialName,
   );
+  // A work order without a prefix is offered its name's initials.
+  late final TextEditingController _prefixController = TextEditingController(
+    text: widget.initialPrefix.isEmpty
+        ? initialsPrefix(widget.initialName)
+        : widget.initialPrefix,
+  );
   String? _error;
+  bool _prefixExisting = false;
 
   @override
   void dispose() {
     _controller.dispose();
+    _prefixController.dispose();
     super.dispose();
   }
 
@@ -353,26 +435,50 @@ class _RenameWorkorderDialogState extends State<_RenameWorkorderDialog> {
       setState(() => _error = 'Name cannot be empty.');
       return;
     }
-    Navigator.pop(context, value);
+    Navigator.pop(context, (
+      value,
+      _prefixController.text.trim(),
+      _prefixExisting,
+    ));
   }
 
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: const Text('Rename Work Order'),
-      content: TextField(
-        controller: _controller,
-        autofocus: true,
-        textInputAction: TextInputAction.done,
-        decoration: InputDecoration(
-          labelText: 'Workorder Name',
-          errorText: _error,
-        ),
-        onChanged: (_) {
-          // Clear the complaint as soon as they start fixing it.
-          if (_error != null) setState(() => _error = null);
-        },
-        onSubmitted: (_) => _submit(),
+      title: const Text('Edit Work Order'),
+      // Scrolls when the keyboard leaves too little room.
+      scrollable: true,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TextField(
+            controller: _controller,
+            autofocus: true,
+            textInputAction: TextInputAction.next,
+            decoration: InputDecoration(
+              labelText: 'Workorder Name',
+              errorText: _error,
+            ),
+            onChanged: (_) {
+              // Clear the complaint as soon as they start fixing it.
+              if (_error != null) setState(() => _error = null);
+            },
+          ),
+          const SizedBox(height: 12),
+          _SurveyPrefixField(
+            controller: _prefixController,
+            onSubmitted: _submit,
+          ),
+          CheckboxListTile(
+            value: _prefixExisting,
+            onChanged: (value) =>
+                setState(() => _prefixExisting = value ?? false),
+            contentPadding: EdgeInsets.zero,
+            controlAffinity: ListTileControlAffinity.leading,
+            title: const Text('Also add it to existing Survey Ids'),
+            subtitle: const Text('e.g. 41 → NWGELN41'),
+          ),
+        ],
       ),
       actions: [
         TextButton(
@@ -381,6 +487,42 @@ class _RenameWorkorderDialogState extends State<_RenameWorkorderDialog> {
         ),
         ElevatedButton(onPressed: _submit, child: const Text('Save')),
       ],
+    );
+  }
+}
+
+/// Input for a work order's Survey Id prefix, with an example of the ids it
+/// produces.
+class _SurveyPrefixField extends StatelessWidget {
+  final TextEditingController controller;
+  final bool enabled;
+  final VoidCallback onSubmitted;
+  final ValueChanged<String>? onChanged;
+
+  const _SurveyPrefixField({
+    required this.controller,
+    required this.onSubmitted,
+    this.onChanged,
+    this.enabled = true,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return TextField(
+      controller: controller,
+      enabled: enabled,
+      textCapitalization: TextCapitalization.characters,
+      textInputAction: TextInputAction.done,
+      decoration: InputDecoration(
+        labelText: 'Survey ID Prefix',
+        hintText: 'e.g. NWGELN',
+        helperText:
+            'Filled in from the name\'s initials. New Survey Ids continue '
+            'from the highest number in the work order.',
+        helperMaxLines: 3,
+      ),
+      onChanged: onChanged,
+      onSubmitted: (_) => onSubmitted(),
     );
   }
 }

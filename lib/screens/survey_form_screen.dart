@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:arrow_survey/models/survey_fields.dart';
 import 'package:arrow_survey/providers/auth_provider.dart';
 import 'package:arrow_survey/providers/workorder_provider.dart';
 import 'package:arrow_survey/screens/survey_list_screen.dart';
@@ -56,14 +57,12 @@ class _SurveyFormScreenState extends State<SurveyFormScreen>
   final _remarksController = TextEditingController();
   final _locationController = TextEditingController();
 
-  /// One controller and one unit per dimension, keyed by the field name the
-  /// web form already stores the value under.
-  final Map<String, TextEditingController> _dimensionControllers = {
-    for (final (key, _) in _dimensions) key: TextEditingController(),
-  };
-  final Map<String, String> _dimensionUnits = {
-    for (final (key, _) in _dimensions) key: _defaultUnit,
-  };
+  /// The measurement sets being entered, in the order they are shown. There
+  /// is always at least one.
+  final List<_MeasurementEntry> _measurements = [];
+
+  /// True while the next Survey Id is being worked out for a new survey.
+  bool _isAssigningId = false;
 
   String? _occupierType;
   String? _residentialType;
@@ -107,6 +106,25 @@ class _SurveyFormScreenState extends State<SurveyFormScreen>
     _workorder = arg.workorder;
     _existing = arg.survey;
     if (_existing != null) _prefill(_existing!);
+    if (_measurements.isEmpty) _measurements.add(_MeasurementEntry());
+    if (!_isEdit && _workorder != null) _assignSurveyId();
+  }
+
+  /// Fills in the next Survey Id for this work order: its prefix followed by
+  /// one more than the highest number already used. Returns the id, or null
+  /// if the existing surveys could not be read.
+  Future<String?> _assignSurveyId() async {
+    setState(() => _isAssigningId = true);
+    try {
+      final existing = await _service.getSurveyIds(_workorder!.id);
+      final id = nextSurveyId(_workorder!.surveyPrefix, existing);
+      if (mounted) _orderController.text = id;
+      return id;
+    } catch (_) {
+      return null;
+    } finally {
+      if (mounted) setState(() => _isAssigningId = false);
+    }
   }
 
   /// Copies a stored record into the form controllers.
@@ -130,12 +148,9 @@ class _SurveyFormScreenState extends State<SurveyFormScreen>
     );
     _strongType = _optionOrNull(field('strong_type'), _strongTypes);
 
-    for (final (key, _) in _dimensions) {
-      _dimensionControllers[key]!.text = field(key);
-      // Web-created records carry no unit; that form only ever took meters.
-      _dimensionUnits[key] =
-          _optionOrNull(field(unitKey(key)), _units) ?? _defaultUnit;
-    }
+    _measurements.addAll(
+      readMeasurements(survey.data).map(_MeasurementEntry.new),
+    );
 
     _latitude = _coordinate(survey.data['latitude']);
     _longitude = _coordinate(survey.data['longitude']);
@@ -160,18 +175,7 @@ class _SurveyFormScreenState extends State<SurveyFormScreen>
   ];
   static const _strongTypes = ['Metal Sheet', 'Load Boring', 'RCC'];
 
-  /// Dimension fields in the order the web form asks for them.
-  static const _dimensions = <(String, String)>[
-    ('width', 'Width'),
-    ('length', 'Length'),
-    ('height', 'Height'),
-  ];
-  static const _units = ['meters', 'feet'];
   static const _unitLabels = {'meters': 'Meters', 'feet': 'Feet'};
-  static const _defaultUnit = 'meters';
-
-  /// Firestore key holding the unit a dimension was entered in.
-  static String unitKey(String key) => '${key}_unit';
 
   @override
   void dispose() {
@@ -181,8 +185,8 @@ class _SurveyFormScreenState extends State<SurveyFormScreen>
     _meterController.dispose();
     _remarksController.dispose();
     _locationController.dispose();
-    for (final controller in _dimensionControllers.values) {
-      controller.dispose();
+    for (final entry in _measurements) {
+      entry.dispose();
     }
     _mapController.dispose();
     _tabController.dispose();
@@ -202,7 +206,11 @@ class _SurveyFormScreenState extends State<SurveyFormScreen>
     // Creating needs a parent work order; editing does not.
     if (!_isEdit && _workorder == null) return;
 
-    if (_orderController.text.trim().isEmpty ||
+    if (_isAssigningId) return;
+
+    // A new survey's id is assigned while saving, so only an edit can leave
+    // it blank.
+    if ((_isEdit && _orderController.text.trim().isEmpty) ||
         _nameController.text.trim().isEmpty ||
         _occupierType == null) {
       setState(
@@ -215,19 +223,21 @@ class _SurveyFormScreenState extends State<SurveyFormScreen>
       return;
     }
 
-    final invalidDimension = _dimensions.where((d) {
-      final text = _dimensionControllers[d.$1]!.text.trim();
-      if (text.isEmpty) return false;
-      final value = double.tryParse(text);
-      return value == null || value < 0;
-    }).firstOrNull;
-    if (invalidDimension != null) {
-      setState(
-        () => _formError =
-            '${invalidDimension.$2} must be a number, e.g. 12 or 12.5.',
-      );
-      _tabController.animateTo(0);
-      return;
+    for (final (index, entry) in _measurements.indexed) {
+      for (final (key, label) in measurementDimensions) {
+        final text = entry.controllers[key]!.text.trim();
+        if (text.isEmpty) continue;
+        final value = double.tryParse(text);
+        if (value == null || value < 0) {
+          setState(
+            () => _formError =
+                '$label in measurement ${index + 1} must be a number, '
+                'e.g. 12 or 12.5.',
+          );
+          _tabController.animateTo(0);
+          return;
+        }
+      }
     }
 
     setState(() {
@@ -246,6 +256,22 @@ class _SurveyFormScreenState extends State<SurveyFormScreen>
         );
       }
 
+      // Someone else may have saved a survey in this work order since the
+      // form opened, so take the next free number now rather than reusing
+      // the one shown. Offline this falls back to the device's copy.
+      if (!_isEdit) {
+        final id = await _assignSurveyId();
+        if (id == null) {
+          throw Exception('could not work out the next Survey Id');
+        }
+      }
+
+      final measurements = [
+        for (final entry in _measurements)
+          if (!isEmptyMeasurement(entry.toSet())) entry.toSet(),
+      ];
+      final first = measurements.firstOrNull ?? _MeasurementEntry.emptySet;
+
       final data = <String, dynamic>{
         'order': _orderController.text.trim(),
         'occupier_name': _nameController.text.trim(),
@@ -253,10 +279,13 @@ class _SurveyFormScreenState extends State<SurveyFormScreen>
         'residential_type': _residentialType,
         'floor_type': _floorController.text.trim(),
         'strong_type': _strongType,
-        // Values stay strings, matching what the web form writes.
-        for (final (key, _) in _dimensions) ...{
-          key: _dimensionControllers[key]!.text.trim(),
-          unitKey(key): _dimensionUnits[key],
+        // Every set, values kept as strings like the web form writes them.
+        'measurements': measurements,
+        // The first set is also kept in the single fields the web app and
+        // older records use, so they still show a measurement.
+        for (final (key, _) in measurementDimensions) ...{
+          key: first[key],
+          unitKey(key): first[unitKey(key)],
         },
         'elec_meter_number': _meterController.text.trim(),
         'remarks': _remarksController.text.trim(),
@@ -441,6 +470,9 @@ class _SurveyFormScreenState extends State<SurveyFormScreen>
   Widget _buildDetailsTab() {
     return ListView(
       padding: const EdgeInsets.all(16),
+      // The iPhone number pad has no Done key, so scrolling is how it gets
+      // out of the way of the fields below.
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       children: [
         Card(
           child: Padding(
@@ -449,7 +481,23 @@ class _SurveyFormScreenState extends State<SurveyFormScreen>
               children: [
                 TextField(
                   controller: _orderController,
-                  decoration: const InputDecoration(labelText: 'Survey Id'),
+                  // A new survey is numbered automatically from the work
+                  // order's prefix; an existing one can still be corrected.
+                  readOnly: !_isEdit,
+                  decoration: InputDecoration(
+                    labelText: 'Survey Id',
+                    helperText: _isEdit ? null : 'Assigned automatically',
+                    suffixIcon: _isAssigningId
+                        ? const Padding(
+                            padding: EdgeInsets.all(12),
+                            child: SizedBox(
+                              height: 16,
+                              width: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                          )
+                        : null,
+                  ),
                 ),
                 const SizedBox(height: 12),
                 TextField(
@@ -506,15 +554,10 @@ class _SurveyFormScreenState extends State<SurveyFormScreen>
                       .toList(),
                   onChanged: (value) => setState(() => _strongType = value),
                 ),
-                for (final (key, label) in _dimensions) ...[
-                  const SizedBox(height: 12),
-                  _buildDimensionField(key, label),
-                ],
                 const SizedBox(height: 12),
                 TextField(
                   controller: _meterController,
-                  // Free text: meter numbers can carry letters and dashes.
-                  textCapitalization: TextCapitalization.characters,
+                  keyboardType: TextInputType.number,
                   decoration: const InputDecoration(
                     labelText: 'Electricity Meter Number',
                   ),
@@ -532,18 +575,85 @@ class _SurveyFormScreenState extends State<SurveyFormScreen>
             ),
           ),
         ),
+        const SizedBox(height: 12),
+        _buildMeasurementsCard(),
       ],
     );
   }
 
+  /// Every measurement set, each with its own width, length and height, and
+  /// a button to add another.
+  Widget _buildMeasurementsCard() {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Measurements',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            for (final (index, entry) in _measurements.indexed) ...[
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Measurement ${index + 1}',
+                      style: Theme.of(context).textTheme.labelLarge,
+                    ),
+                  ),
+                  if (_measurements.length > 1)
+                    IconButton(
+                      icon: const Icon(Icons.delete_outline),
+                      tooltip: 'Remove measurement ${index + 1}',
+                      onPressed: () {
+                        final removed = _measurements[index];
+                        setState(() => _measurements.removeAt(index));
+                        // Its fields are still mounted until this frame is
+                        // rebuilt, so release the controllers afterwards.
+                        WidgetsBinding.instance.addPostFrameCallback(
+                          (_) => removed.dispose(),
+                        );
+                      },
+                    ),
+                ],
+              ),
+              for (final (key, label) in measurementDimensions) ...[
+                _buildDimensionField(entry, key, label),
+                const SizedBox(height: 8),
+              ],
+              if (index < _measurements.length - 1) const Divider(height: 24),
+            ],
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              icon: const Icon(Icons.add),
+              label: const Text('Add measurement'),
+              onPressed: () =>
+                  setState(() => _measurements.add(_MeasurementEntry())),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   /// A numeric input with its unit picker beside it.
-  Widget _buildDimensionField(String key, String label) {
+  Widget _buildDimensionField(
+    _MeasurementEntry entry,
+    String key,
+    String label,
+  ) {
     return Row(
+      // Tied to the set, so removing an earlier set cannot hand this row's
+      // unit picker state to the set that moves into its place.
+      key: ValueKey('${identityHashCode(entry)}-$key'),
       crossAxisAlignment: CrossAxisAlignment.end,
       children: [
         Expanded(
           child: TextField(
-            controller: _dimensionControllers[key],
+            controller: entry.controllers[key],
             keyboardType: const TextInputType.numberWithOptions(decimal: true),
             decoration: InputDecoration(labelText: label),
           ),
@@ -552,9 +662,9 @@ class _SurveyFormScreenState extends State<SurveyFormScreen>
         SizedBox(
           width: 120,
           child: DropdownButtonFormField<String>(
-            value: _dimensionUnits[key],
+            value: entry.units[key],
             decoration: const InputDecoration(labelText: 'Unit'),
-            items: _units
+            items: measurementUnits
                 .map(
                   (unit) => DropdownMenuItem(
                     value: unit,
@@ -563,7 +673,7 @@ class _SurveyFormScreenState extends State<SurveyFormScreen>
                 )
                 .toList(),
             onChanged: (unit) {
-              if (unit != null) setState(() => _dimensionUnits[key] = unit);
+              if (unit != null) setState(() => entry.units[key] = unit);
             },
           ),
         ),
@@ -772,5 +882,44 @@ class _SurveyFormScreenState extends State<SurveyFormScreen>
         ),
       ],
     );
+  }
+}
+
+/// The inputs for one measurement set on the form.
+class _MeasurementEntry {
+  final Map<String, TextEditingController> controllers = {
+    for (final (key, _) in measurementDimensions) key: TextEditingController(),
+  };
+  final Map<String, String> units = {
+    for (final (key, _) in measurementDimensions) key: defaultMeasurementUnit,
+  };
+
+  _MeasurementEntry([MeasurementSet? set]) {
+    if (set == null) return;
+    for (final (key, _) in measurementDimensions) {
+      controllers[key]!.text = set[key] ?? '';
+      units[key] = set[unitKey(key)] ?? defaultMeasurementUnit;
+    }
+  }
+
+  /// A set with no values, in meters.
+  static final MeasurementSet emptySet = {
+    for (final (key, _) in measurementDimensions) ...{
+      key: '',
+      unitKey(key): defaultMeasurementUnit,
+    },
+  };
+
+  MeasurementSet toSet() => {
+    for (final (key, _) in measurementDimensions) ...{
+      key: controllers[key]!.text.trim(),
+      unitKey(key): units[key]!,
+    },
+  };
+
+  void dispose() {
+    for (final controller in controllers.values) {
+      controller.dispose();
+    }
   }
 }
